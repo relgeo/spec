@@ -31,4 +31,3 @@ jobs:
             echo "Unresolved conflict marker found in specification Markdown." >&2
             exit 1
           fi
-
