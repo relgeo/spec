@@ -1,75 +1,191 @@
-name: Notify workspace after RelGeo Child CI
+name: Refresh Flutter spec snapshot
 
 on:
   workflow_run:
     workflows: [RelGeo Child CI]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact successful spec main commit to snapshot
+        required: true
+        type: string
+      run_id:
+        description: Successful RelGeo Child CI run for the source SHA
+        required: true
+        type: string
 
 permissions:
+  actions: read
   contents: read
 
+concurrency:
+  group: refresh-flutter-spec-snapshot-${{ github.event.workflow_run.head_sha || inputs.source_sha || 'manual' }}
+  cancel-in-progress: false
+
 jobs:
-  notify:
+  refresh:
+    name: Generate and publish the validated offline spec snapshot
     if: >-
       ${{
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == 'relgeo/spec'
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == 'relgeo/spec') ||
+        github.event_name == 'workflow_dispatch'
       }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - name: Check whether the spec source changed
-        id: scope
+      - name: Resolve source run and skip workflow-only changes
+        id: source
         uses: actions/github-script@v8
+        env:
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
         with:
-          github-token: ${{ github.token }}
           script: |
-            const run = context.payload.workflow_run;
-            const { data: commit } = await github.rest.repos.getCommit({
-              owner: 'relgeo',
-              repo: 'spec',
-              ref: run.head_sha,
+            const manual = context.eventName === 'workflow_dispatch';
+            const runId = Number(manual ? process.env.INPUT_RUN_ID : context.payload.workflow_run.id);
+            const expectedSha = String(manual ? process.env.INPUT_SHA : context.payload.workflow_run.head_sha).toLowerCase();
+            if (!/^[0-9a-f]{40}$/.test(expectedSha) || !Number.isInteger(runId) || runId < 1) {
+              throw new Error('A full source SHA and successful RelGeo Child CI run ID are required.');
+            }
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              owner: 'relgeo', repo: 'spec', run_id: runId,
             });
-            const sourceFiles = (commit.files ?? []).filter(({ filename }) =>
-              !filename.startsWith('.github/workflows/')
-            );
-            core.setOutput('dispatch', sourceFiles.length > 0 ? 'true' : 'false');
-            core.info(sourceFiles.length > 0
-              ? `Dispatching ${sourceFiles.length} spec source change(s).`
-              : 'Workflow-only change; the normative spec revision is unchanged.');
+            if (run.head_sha !== expectedSha || run.status !== 'completed' || run.conclusion !== 'success' ||
+                run.event !== 'push' || run.head_branch !== 'main' ||
+                run.head_repository?.full_name !== 'relgeo/spec' ||
+                String(run.path || '').split('@', 1)[0] !== '.github/workflows/child-ci.yml') {
+              throw new Error('Source run does not prove a successful spec main push for the requested exact SHA.');
+            }
+            const { data: recentRuns } = await github.rest.actions.listWorkflowRuns({
+              owner: 'relgeo', repo: 'spec', workflow_id: run.path.split('@', 1)[0],
+              branch: 'main', status: 'completed', per_page: 100,
+            });
+            const newerRuns = recentRuns.workflow_runs
+              .filter(candidate => candidate.event === 'push' && candidate.head_branch === 'main' &&
+                candidate.conclusion === 'success' && candidate.head_sha !== expectedSha &&
+                candidate.run_number > run.run_number)
+              .sort((a, b) => b.run_number - a.run_number);
+            for (const candidate of newerRuns) {
+              const { data: commit } = await github.rest.repos.getCommit({
+                owner: 'relgeo', repo: 'spec', ref: candidate.head_sha,
+              });
+              if ((commit.files ?? []).some(({ filename }) => !filename.startsWith('.github/workflows/'))) {
+                throw new Error(`Refusing stale spec revision ${expectedSha}; newer successful source run #${candidate.run_number} validates ${candidate.head_sha}.`);
+              }
+            }
 
-      - name: Create app token for workspace dispatch
-        if: steps.scope.outputs.dispatch == 'true'
-        id: app-token
+            if (!manual) {
+              const { data: commit } = await github.rest.repos.getCommit({
+                owner: 'relgeo', repo: 'spec', ref: expectedSha,
+              });
+              const sourceFiles = (commit.files ?? []).filter(({ filename }) =>
+                !filename.startsWith('.github/workflows/'));
+              if (sourceFiles.length === 0) {
+                core.info('Workflow-only commit; no normative source snapshot update is needed.');
+                core.setOutput('skip', 'true');
+                return;
+              }
+            }
+            core.setOutput('skip', 'false');
+            core.setOutput('sha', expectedSha);
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('run_url', run.html_url);
+            core.info(`Validated spec ${expectedSha} from ${run.html_url}.`);
+
+      - name: Create read token for workspace tooling
+        if: steps.source.outputs.skip != 'true'
+        id: workspace-token
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.RELGeo_AUTOMATION_APP_ID }}
           private-key: ${{ secrets.RELGeo_AUTOMATION_PRIVATE_KEY }}
           owner: relgeo
           repositories: workspace
+          permission-contents: read
+
+      - name: Create write token for Flutter snapshot
+        if: steps.source.outputs.skip != 'true'
+        id: flutter-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELGeo_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.RELGeo_AUTOMATION_PRIVATE_KEY }}
+          owner: relgeo
+          repositories: flutter
           permission-contents: write
 
-      - name: Dispatch completed successful CI run
-        if: steps.scope.outputs.dispatch == 'true'
-        uses: actions/github-script@v8
+      - name: Check out workspace automation tooling
+        if: steps.source.outputs.skip != 'true'
+        uses: actions/checkout@v7
         with:
-          github-token: ${{ steps.app-token.outputs.token }}
-          script: |
-            const run = context.payload.workflow_run;
-            await github.rest.repos.createDispatchEvent({
-              owner: 'relgeo',
-              repo: 'workspace',
-              event_type: 'submodule_ci_succeeded',
-              client_payload: {
-                submodule: 'spec',
-                repository: 'relgeo/spec',
-                path: 'spec',
-                sha: run.head_sha,
-                run_id: String(run.id),
-                run_url: run.html_url,
-                workflow: '.github/workflows/child-ci.yml',
-                branch: 'refs/heads/main'
-              }
-            });
+          repository: relgeo/workspace
+          ref: main
+          token: ${{ steps.workspace-token.outputs.token }}
+          path: workspace
+          persist-credentials: false
+
+      - name: Check out exact spec source
+        if: steps.source.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          path: workspace/spec
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out Flutter main
+        if: steps.source.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: relgeo/flutter
+          ref: main
+          token: ${{ steps.flutter-token.outputs.token }}
+          path: workspace/flutter
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Node.js
+        if: steps.source.outputs.skip != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.21.0
+
+      - name: Generate and commit the exact spec snapshot
+        if: steps.source.outputs.skip != 'true'
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          node workspace/scripts/sync-flutter-spec-snapshot.mjs \
+            --sync \
+            --source-root="$GITHUB_WORKSPACE/workspace/spec/id" \
+            --snapshot-root="$GITHUB_WORKSPACE/workspace/flutter/assets/relgeo_spec/v0.5" \
+            --source-revision="$SOURCE_SHA"
+
+          git -C workspace/flutter config user.name "relgeo-automation[bot]"
+          git -C workspace/flutter config user.email "relgeo-automation[bot]@users.noreply.github.com"
+          git -C workspace/flutter add -- assets/relgeo_spec/v0.5
+          if git -C workspace/flutter diff --cached --quiet; then
+            echo "Flutter snapshot already records spec $SOURCE_SHA."
+            exit 0
+          fi
+          changed_paths="$(git -C workspace/flutter diff --cached --name-only)"
+          if [ -z "$changed_paths" ] || printf '%s\n' "$changed_paths" | grep -Ev '^assets/relgeo_spec/v0\.5/' >/dev/null; then
+            echo "Snapshot automation staged an unexpected Flutter path." >&2
+            printf '%s\n' "$changed_paths" >&2
+            exit 1
+          fi
+          git -C workspace/flutter commit -m "chore: refresh offline spec snapshot $SOURCE_SHA"
+          git -C workspace/flutter push origin HEAD:main
+          {
+            echo "### Flutter spec snapshot refreshed"
+            echo "- Spec revision: `$SOURCE_SHA`"
+            echo "- Source CI: [${{ steps.source.outputs.run_id }}](${{ steps.source.outputs.run_url }})"
+            echo "- Flutter commit: `$(git -C workspace/flutter rev-parse HEAD)`"
+          } >> "$GITHUB_STEP_SUMMARY"
