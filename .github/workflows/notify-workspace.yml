@@ -20,7 +20,28 @@ jobs:
       }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check whether the spec source changed
+        id: scope
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const run = context.payload.workflow_run;
+            const { data: commit } = await github.rest.repos.getCommit({
+              owner: 'relgeo',
+              repo: 'spec',
+              ref: run.head_sha,
+            });
+            const sourceFiles = (commit.files ?? []).filter(({ filename }) =>
+              !filename.startsWith('.github/workflows/')
+            );
+            core.setOutput('dispatch', sourceFiles.length > 0 ? 'true' : 'false');
+            core.info(sourceFiles.length > 0
+              ? `Dispatching ${sourceFiles.length} spec source change(s).`
+              : 'Workflow-only change; the normative spec revision is unchanged.');
+
       - name: Create app token for workspace dispatch
+        if: steps.scope.outputs.dispatch == 'true'
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
@@ -31,6 +52,7 @@ jobs:
           permission-contents: write
 
       - name: Dispatch completed successful CI run
+        if: steps.scope.outputs.dispatch == 'true'
         uses: actions/github-script@v8
         with:
           github-token: ${{ steps.app-token.outputs.token }}
