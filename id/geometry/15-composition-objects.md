@@ -368,7 +368,7 @@ objects:
 
 Semantics minimum aktif v0.5:
 
-1. `target` hanya boleh berupa geometri `path-ref` yang didukung
+1. `target` hanya boleh berupa geometri `pathRef` yang didukung
 2. bentuk awal yang dibakukan adalah `at: point`
 3. titik `at` harus benar-benar berada pada target; engine tidak boleh diam-diam memproyeksikan atau mencari titik terdekat
 4. tanpa `pick`, hasil `split` dibaca sebagai collection berisi dua bagian traversal berurutan
@@ -435,11 +435,11 @@ Prinsip minimum:
 Contoh arah yang diharapkan:
 
 ```txt
-rotate(line)       -> line-like path-ref
+rotate(line)       -> line-like pathRef
 translate(circle)  -> circle-like ClosedShape
-reverse(path)      -> path-ref
+reverse(path)      -> pathRef
 mirror(polygon)    -> ClosedShape
-split(path)        -> collection<path-like> | path-ref
+split(path)        -> collection<path-like> | pathRef
 ```
 
 ### Anchors
