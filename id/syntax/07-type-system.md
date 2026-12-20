@@ -280,6 +280,19 @@ objects:
 
 ---
 
+### objectRef
+
+Referensi ke identity objek RelGeo. Nilainya adalah nama objek yang tidak
+kosong dan harus dapat di-resolve pada scope yang berlaku. Referensi menjaga
+identity objek dan tidak menyalin geometrinya. Kelayakan geometri diperiksa
+oleh operasi yang menggunakan referensi tersebut.
+
+Pada parameter komponen, nilai dapat diberikan melalui `params`. Parameter
+tanpa default wajib diisi pada instance. `array` dan `collection` dapat membawa
+referensi objek untuk efek komponen sesuai kontrak Component.
+
+---
+
 ### ClosedShape
 
 Surface semantik untuk object tertutup 2D yang sah dipakai pada query seperti `area(...)` dan `perimeter(...)`.
